@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { Anchor, ClipboardList, Flag, Pause, Play, RotateCcw, Target } from "lucide-react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { Anchor, Binoculars, ClipboardList, Flag, Pause, Play, RotateCcw, Target } from "lucide-react";
 import { advanceFixedSteps } from "../core/simulationEngine";
 import { advanceVessel, calculateCpa, velocityFromCourse, type VesselState } from "../core/navigation";
 import { motionVectorToRadar, projectRelativePosition, type RadarVectorMode } from "../core/radar";
@@ -16,6 +16,8 @@ import { COLREG_RULES } from "../core/colregRules";
 import { createObservations, observeRanges } from "../core/trainingRun";
 import EcdisModule from "./EcdisModule";
 import TrainingDialog from "./TrainingDialog";
+
+const BridgeView = lazy(() => import("./BridgeView"));
 
 const STEP_SECONDS = 0.1;
 const RADAR_RANGE_NM = DEFAULT_RADAR_CONFIG.maximumRangeNm;
@@ -72,11 +74,12 @@ export default function App() {
   const [selectedScenarioId, setSelectedScenarioId] = useState(ENCOUNTER_SCENARIOS[0].id);
   const [trainingDialog, setTrainingDialog] = useState<"scenarios" | "report" | null>(null);
   const [finished, setFinished] = useState(false);
+  const [scenarioRun, setScenarioRun] = useState(0);
   const [simulationRate, setSimulationRate] = useState(1);
   const [activeScenario, setActiveScenario] = useState<EncounterScenario>(ENCOUNTER_SCENARIOS[0]);
   const [ship, setShip] = useState<ShipDynamicsState>(() => createScenarioShipState(ENCOUNTER_SCENARIOS[0]));
   const [running, setRunning] = useState(false);
-  const [activeTab, setActiveTab] = useState<"radar" | "ecdis">("radar");
+  const [activeTab, setActiveTab] = useState<"radar" | "ecdis" | "bridge">("radar");
   const [autopilot, setAutopilot] = useState<AutopilotState>(() => createAutopilotState());
   const [eblBearingDeg, setEblBearingDeg] = useState(0);
   const [vrmRangeNm, setVrmRangeNm] = useState(1.5);
@@ -247,6 +250,7 @@ export default function App() {
 
   const loadScenario = (scenario: EncounterScenario, startRunning = false) => {
     setRunning(startRunning);
+    setScenarioRun((run) => run + 1);
     setFinished(false);
     setSelectedRadarTargetId(null);
     setTargetInfoTab("multiple");
@@ -478,6 +482,7 @@ export default function App() {
       {!finished && ship.elapsedSeconds === 0 && <p className="training-hint">Нажмите «Пуск», выберите отметку на радаре и возьмите её на сопровождение ARPA. Задание доступно в разделе «Сценарии».</p>}
       <nav className="module-tabs" aria-label="Навигационные модули">
         <button type="button" className={activeTab === "radar" ? "module-tab active" : "module-tab"} aria-pressed={activeTab === "radar"} onClick={() => setActiveTab("radar")}><Target size={14}/> РЛС / ARPA</button>
+        <button type="button" className={activeTab === "bridge" ? "module-tab active" : "module-tab"} aria-pressed={activeTab === "bridge"} onClick={() => setActiveTab("bridge")}><Binoculars size={14}/> 3D-мостик</button>
         <button type="button" className={activeTab === "ecdis" ? "module-tab active" : "module-tab"} aria-pressed={activeTab === "ecdis"} onClick={() => setActiveTab("ecdis")}><Anchor size={14}/> ECDIS</button>
       </nav>
       {trainingDialog === "scenarios" && <TrainingDialog title="Учебные сценарии" onClose={() => setTrainingDialog(null)}>
@@ -974,7 +979,12 @@ export default function App() {
         <p className="cpa-note">Захват выполняется вручную по радиолокационной отметке. Сопровождение использует только завершённые обзоры радара. Lost фиксируется после трёх пропущенных обзоров (7,5 с). При повторном обнаружении той же отметки трек захватывается заново без старой истории. Target Swap выявляется по прогнозируемому положению и однозначному сопоставлению отметок с активными треками; это упрощённая детерминированная модель, а не сертифицированный алгоритм. Trial Manoeuvre пересчитывает CPA/TCPA для заданных пробных курса и скорости, не меняя реальное движение судна. Тревога — учебная, не норматив COLREG.</p>
       </section></details>
       <div className="notice"><b>Ограничение учебной модели:</b> искусственные шумы и пропуски отметок отключены; обзор обновляется каждые 2,5 секунды. Нет моделирования диаграммы направленности антенны, мощности передатчика, отражательной способности, затенения, многолучёвости, Sea/Rain Clutter и ложных целей. Исторический след строится только по реально полученным радиолокационным отметкам; при пропуске обзора новая точка не добавляется. ARPA не является сертифицированным прибором. Сценарии предназначены для обучения, а не для реального судовождения.</div>
-      </div><div className="module-view" hidden={activeTab !== "ecdis"}><EcdisModule ship={ship} targets={targets}/></div>
+      </div><div className="module-view" hidden={activeTab !== "ecdis"}><EcdisModule ship={ship} targets={targets} scenarioRun={scenarioRun}/></div>
+      {activeTab === "bridge" && <Suspense fallback={<p className="training-hint" role="status">Загружается 3D-мостик…</p>}>
+        <BridgeView ship={ship} targets={targets} visibilityNm={activeScenario.visibilityNm} autopilotEngaged={autopilot.engaged}
+          onThrottle={(throttlePercent) => updateShip((current) => ({ ...current, throttlePercent }))}
+          onRudder={(rudderDeg) => updateShip((current) => ({ ...current, rudderDeg }))}/>
+      </Suspense>}
     </section>
   </main>;
 }

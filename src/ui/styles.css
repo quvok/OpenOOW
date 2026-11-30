@@ -701,3 +701,76 @@ input[type=range]{accent-color:#a6b58b}
   .training-actions button { min-width: 0; padding-inline: 7px; }
   .training-speed { gap: 4px; }
 }
+
+.bridge-stage { position: relative; min-width: 0; border: 1px solid #394b50; background: #102128; }
+.bridge-canvas { height: clamp(250px, 56vh, 660px); }
+.bridge-canvas canvas { display: block; width: 100%; height: 100%; }
+.bridge-instrument, .bridge-visibility {
+  position: absolute; top: 12px; padding: 8px 11px; border: 1px solid #a7bfba70;
+  border-radius: 4px; background: #122327ed; color: #e8f3f0; font: 12px system-ui, sans-serif;
+}
+.bridge-instrument { left: 12px; display: flex; align-items: center; gap: 8px; }
+.bridge-instrument small { display: block; font-size: 9px; }
+.bridge-instrument b { font: 700 18px monospace; }
+.bridge-visibility { right: 12px; }
+.bridge-unavailable { position: absolute; inset: 32% 10% auto; text-align: center; color: #dde6e2; }
+.bridge-console { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
+.bridge-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 9px 0 0; }
+.bridge-console button { min-height: 37px; }
+.bridge-control { display: block; margin-top: 10px; font: 13px system-ui, sans-serif; }
+.bridge-control output { float: right; color: #c2dfb0; font-family: monospace; }
+.bridge-control input { display: block; margin-block: 7px 2px; }
+.bridge-console small { color: #b0bdb1; }
+@media (max-width: 620px) {
+  .bridge-console { grid-template-columns: minmax(0, 1fr); }
+  .bridge-instrument, .bridge-visibility { padding: 6px; }
+}
+
+/* Training chart palettes and chart controls. */
+.ecdis-workspace {
+  --chart-uncovered: #203038;
+  --chart-deep: #163a4c;
+  --chart-shallow: #155367;
+  --chart-safety: #216b7c;
+  --chart-unsafe: #248495;
+  --chart-edge: #6ba2af;
+  --chart-label: #e8eef0;
+  --chart-halo: #11262f;
+  --chart-contour: #fff1a3;
+}
+.ecdis-workspace.ecdis-day {
+  --chart-uncovered: #aebac0;
+  --chart-deep: #e0e9e9;
+  --chart-shallow: #b5d5dd;
+  --chart-safety: #8cc3d8;
+  --chart-unsafe: #65abc9;
+  --chart-edge: #52747d;
+  --chart-label: #172d3b;
+  --chart-halo: #e7edf0;
+  --chart-contour: #29374b;
+}
+.ecdis-workspace .ecdis-chart { background: var(--chart-uncovered); cursor: grab; touch-action: none; }
+.ecdis-workspace .ecdis-chart:active { cursor: grabbing; }
+.ecdis-workspace .ecdis-chart.ecdis-plotting { cursor: crosshair; touch-action: pan-y; }
+.ecdis-uncovered-water, .ecdis-area-unknown { fill: var(--chart-uncovered); }
+.ecdis-area { stroke: var(--chart-edge); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.ecdis-area-deep { fill: var(--chart-deep); }
+.ecdis-area-shallow { fill: var(--chart-shallow); }
+.ecdis-area-safety { fill: var(--chart-safety); }
+.ecdis-area-unsafe { fill: var(--chart-unsafe); }
+.ecdis-workspace :is(.ecdis-depth-label, .ecdis-north-label, .ecdis-imported-sounding text) {
+  fill: var(--chart-label); stroke: var(--chart-halo); paint-order: stroke; stroke-width: 2.5px;
+}
+.ecdis-workspace .ecdis-north-arrow { stroke: var(--chart-label); }
+.ecdis-day .ecdis-land { fill: #c8b898; stroke: #887655; }
+.ecdis-workspace .ecdis-safety-contour { stroke: var(--chart-contour); stroke-width: 2; stroke-dasharray: none; vector-effect: non-scaling-stroke; }
+.ecdis-workspace .ecdis-sounding-danger text { font-weight: 800; }
+.ecdis-workspace .ecdis-xtd-limit { stroke: #805094; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.ecdis-map-actions button { min-height: 34px; }
+.ecdis-map-actions button[aria-pressed="true"] { background: #2b484f; color: #ecf8f5; }
+.ecdis-inspection, .ecdis-live-warning { padding: 8px 10px; margin: 0; color: #dce5e1; font: 12px system-ui, sans-serif; }
+.ecdis-live-warning { background: #542e20; color: #ffdfc5; }
+.ecdis-day .ecdis-own-ship path { fill: #1a4253; stroke: #f7fdff; }
+.ecdis-day .ecdis-own-ship circle { stroke: #1a4253; }
+.ecdis-day .ecdis-hazard-label { fill: #6c3017; stroke: var(--chart-halo); }
+.ecdis-map-legend .ecdis-legend-shallow { background: var(--chart-unsafe); }

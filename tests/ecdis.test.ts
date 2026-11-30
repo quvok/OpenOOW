@@ -206,7 +206,7 @@ describe("ECDIS GeoJSON chart ingestion", () => {
     const routeAcrossHole = assessRoute([
       { id: "a", name: "A", eastNm: -1, northNm: 0 },
       { id: "b", name: "B", eastNm: 1, northNm: 0 },
-    ], imported.areas, [], 10, 0.02);
+    ], imported.areas, [], 10);
     expect(routeAcrossHole.safe).toBe(false);
     expect(routeAcrossHole.unchartedIntersections.length).toBeGreaterThan(0);
   });
@@ -231,5 +231,33 @@ describe("ECDIS GeoJSON chart ingestion", () => {
     expect(imported.areas[0].holes).toHaveLength(1);
     expect(imported.areas[1].holes).toBeUndefined();
     expect(chartedDepthAt({ eastNm: 1, northNm: 1 }, imported.areas)).toBeNull();
+  });
+});
+
+describe("continuous route checks", () => {
+  const route = [
+    { id: "A", name: "A", eastNm: 0, northNm: 0 },
+    { id: "B", name: "B", eastNm: 1, northNm: 0 },
+  ];
+  const area = (id: string, from: number, to: number, depthM?: number) => ({
+    id, name: id, kind: "charted" as const, depthM,
+    polygon: [{ eastNm: from, northNm: -1 }, { eastNm: to, northNm: -1 },
+      { eastNm: to, northNm: 1 }, { eastNm: from, northNm: 1 }],
+  });
+
+  it("finds narrow depth changes and small hazards between the old sampling points", () => {
+    const result = assessRoute(route, [area("base", -1, 2, 30), area("shoal", 0.021, 0.023, 3)],
+      [{ id: "rock", name: "rock", position: { eastNm: 0.027, northNm: 0 }, radiusNm: 0.003 }], 10);
+    expect(result.minimumChartedDepthM).toBe(3);
+    expect(result.shallowWaterIntersections).toEqual(["shoal"]);
+    expect(result.hazardIntersections).toEqual(["rock"]);
+  });
+
+  it("does not treat a narrow break or missing depth as covered", () => {
+    const result = assessRoute(route, [area("start", -1, 0.021, 30), area("unknown", 0.021, 0.022),
+      area("end", 0.022, 2, 30)], [], 10);
+    expect(result.safe).toBe(false);
+    expect(result.unchartedIntersections).toHaveLength(1);
+    expect(chartedDepthAt({ eastNm: 0, northNm: 0 }, [area("unknown", -1, 2)])).toBeNull();
   });
 });
