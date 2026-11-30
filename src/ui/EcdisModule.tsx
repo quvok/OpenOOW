@@ -1,16 +1,18 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type MouseEvent } from "react";
-import { Anchor, Map, RotateCcw, Trash2 } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type MouseEvent, type PointerEvent } from "react";
+import { Anchor, Crosshair, Map, Minus, Plus, RotateCcw, Trash2 } from "lucide-react";
+import { chartScreenToPosition } from "../core/chartView";
 import type { ShipDynamicsState } from "../core/shipDynamics";
 import type { VesselState } from "../core/navigation";
 import {
-  assessRoute, bearingDeg, buildRouteLegs, calculateActiveLegNavigation, calculateWheelOverDistanceNm, chartedDepthAt,
+  assessRoute, bearingDeg, buildRouteLegs, calculateActiveLegNavigation, calculateWheelOverDistanceNm, chartedDepthAt, classifyDepth,
   formatCoordinate, fromGeographicPosition, importGeoJsonChart, resolveActiveLegIndex, toGeographicPosition, TRAINING_CHART_AREAS,
-  TRAINING_CHART_HAZARDS, type GeoOrigin, type ImportedChartData, type RouteWaypoint,
+  TRAINING_CHART_HAZARDS, type GeoOrigin, type LocalPosition, type RouteWaypoint,
 } from "../core/ecdis";
 
 interface Props {
   ship: ShipDynamicsState;
   targets: VesselState[];
+  scenarioRun: number;
 }
 
 const WIDTH = 1000;
@@ -44,7 +46,7 @@ function makeWaypoint(index: number, eastNm: number, northNm: number): RouteWayp
   return { id: "WP-" + String(index).padStart(2, "0"), name: "WP " + String(index).padStart(2, "0"), eastNm, northNm };
 }
 
-export default function EcdisModule({ ship, targets }: Props) {
+export default function EcdisModule({ ship, targets, scenarioRun }: Props) {
   const [route, setRoute] = useState<RouteWaypoint[]>([]);
   const [routeStart, setRouteStart] = useState<{ eastNm: number; northNm: number } | null>(null);
   const [origin, setOrigin] = useState<GeoOrigin>({ latitudeDeg: 0, longitudeDeg: 0 });
@@ -52,10 +54,14 @@ export default function EcdisModule({ ship, targets }: Props) {
   const [ukcM, setUkcM] = useState(1.5);
   const [xtdNm, setXtdNm] = useState(0.5);
   const [showDepths, setShowDepths] = useState(true);
-  const [showHazards, setShowHazards] = useState(true);
+  const [dayPalette, setDayPalette] = useState(true);
   const [headUp, setHeadUp] = useState(false);
   const [selectedWaypointId, setSelectedWaypointId] = useState<string | null>(null);
-  const [routeEdit, setRouteEdit] = useState(true);
+  const [routeEdit, setRouteEdit] = useState(false);
+  const [mapCenter, setMapCenter] = useState<LocalPosition | null>(null);
+  const [inspectPosition, setInspectPosition] = useState<LocalPosition | null>(null);
+  const pointer = useRef<{ id: number; x: number; y: number; center: LocalPosition; moved: boolean } | null>(null);
+  const waypointSequence = useRef(1);
   const [chartScale, setChartScale] = useState(1);
   const [activeLegIndex, setActiveLegIndex] = useState(0);
   const [arrivalRadiusNm, setArrivalRadiusNm] = useState(0.05);
@@ -69,15 +75,23 @@ export default function EcdisModule({ ship, targets }: Props) {
   const importedChart = useMemo(() => chartSource ? importGeoJsonChart(chartSource.data, origin, chartSource.name) : null, [chartSource, origin]);
   const chartAreas = importedChart ? importedChart.areas : TRAINING_CHART_AREAS;
   const chartHazards = importedChart ? importedChart.hazards : TRAINING_CHART_HAZARDS;
+  const depthAreas = useMemo(() => chartAreas.filter((area) => area.kind !== "land")
+    .sort((a, b) => (b.depthM ?? Infinity) - (a.depthM ?? Infinity)), [chartAreas]);
 
-  const [statusMessage, setStatusMessage] = useState("Нажмите на карту, чтобы добавить первую маршрутную точку.");
+  const [statusMessage, setStatusMessage] = useState("Выберите «Проложить маршрут», чтобы добавить путевые точки.");
   const ownPosition = { eastNm: ship.eastNm, northNm: ship.northNm };
   const requiredDepthM = draftM + ukcM;
+  const depthLimitM = Math.max(requiredDepthM, safetyDepthM);
+  const depthDisplay = { safetyDepthM: depthLimitM, safetyContourM: Math.max(depthLimitM, safetyContourM), shallowContourM: Math.max(depthLimitM, safetyContourM, shallowContourM) };
+  const displayedContour = useMemo(() => {
+    const depths = importedChart?.contours.map((contour) => contour.depthM).filter((depth) => depth >= Math.max(requiredDepthM, safetyDepthM, safetyContourM)) ?? [];
+    return depths.length ? Math.min(...depths) : null;
+  }, [importedChart, requiredDepthM, safetyDepthM, safetyContourM]);
   const monitoringRoute = useMemo(() => routeStart ? [{ id: "OWN-START", name: "OWN SHIP", ...routeStart }, ...route] : route, [route, routeStart]);
   useEffect(() => {
     setActiveLegIndex((current) => resolveActiveLegIndex(monitoringRoute, ownPosition, current, arrivalRadiusNm));
   }, [monitoringRoute, ship.eastNm, ship.northNm, arrivalRadiusNm]);
-  useEffect(() => { setActiveLegIndex(0); }, [route.length, routeStart]);
+  useEffect(() => { setActiveLegIndex(0); }, [route, routeStart, scenarioRun]);
   const activeNavigation = useMemo(() => calculateActiveLegNavigation(monitoringRoute, ownPosition, activeLegIndex), [monitoringRoute, activeLegIndex, ship.eastNm, ship.northNm]);
   const crossTrack = useMemo(() => {
     if (!activeNavigation) return null;
@@ -90,8 +104,15 @@ export default function EcdisModule({ ship, targets }: Props) {
       segmentIndex: activeNavigation.activeLegIndex, alongTrackNm: activeNavigation.alongTrackNm, nearestPoint,
       bearingDeg: bearingDeg(activeNavigation.from, activeNavigation.to) };
   }, [activeNavigation]);
-  const routeAssessment = useMemo(() => assessRoute(monitoringRoute, chartAreas, chartHazards, Math.max(requiredDepthM, safetyDepthM)), [monitoringRoute, requiredDepthM, safetyDepthM, chartAreas, chartHazards]);
+  const routeAssessment = useMemo(() => assessRoute(monitoringRoute, chartAreas, chartHazards, depthLimitM), [monitoringRoute, depthLimitM, chartAreas, chartHazards]);
   const legs = useMemo(() => buildRouteLegs(monitoringRoute), [monitoringRoute]);
+  const turns = legs.slice(1).flatMap((outgoing, index) => {
+    const incoming = legs[index];
+    if (incoming.distanceNm < 1e-6 || outgoing.distanceNm < 1e-6) return [];
+    const delta = ((outgoing.bearingDeg - incoming.bearingDeg + 540) % 360) - 180;
+    const distance = calculateWheelOverDistanceNm(ship.speedKn, plannedRotDegPerMin, delta);
+    return [{ point: incoming.to, bearing: incoming.bearingDeg, delta, distance }];
+  });
   const ownDepth = chartedDepthAt(ownPosition, chartAreas);
   const selectedWaypoint = route.find((point) => point.id === selectedWaypointId) ?? null;
   const distanceToNext = activeNavigation?.distanceToWaypointNm ?? null;
@@ -99,24 +120,80 @@ export default function EcdisModule({ ship, targets }: Props) {
   const remainingDistance = activeNavigation?.remainingRouteNm ?? routeAssessment.totalDistanceNm;
   const etaMinutes = ship.speedKn > 0.1 ? remainingDistance / ship.speedKn * 60 : null;
   const geoOwn = toGeographicPosition(ownPosition, origin);
-  const mapTransform = "translate(" + (CENTER_X - ship.eastNm * SCALE * chartScale) + " " + (CENTER_Y + ship.northNm * SCALE * chartScale) + ") scale(" + chartScale + ") translate(" + -CENTER_X + " " + -CENTER_Y + ")" + (headUp ? " rotate(" + -ship.headingDeg + " " + CENTER_X + " " + CENTER_Y + ")" : "");
+  const center = mapCenter ?? ownPosition;
+  const rotation = headUp ? ship.headingDeg : 0;
+  const chartView = { center, headingDeg: rotation, pixelsPerMile: SCALE * chartScale, width: WIDTH, height: HEIGHT };
+  const centerPoint = toScreen(center.eastNm, center.northNm);
+  const mapTransform = `translate(${CENTER_X} ${CENTER_Y}) rotate(${-rotation}) scale(${chartScale}) translate(${-centerPoint.x} ${-centerPoint.y})`;
+  const inspectedDepth = inspectPosition ? chartedDepthAt(inspectPosition, chartAreas) : null;
+  const ownAlarm = ownDepth === null ? "Нет данных о глубине под судном" : ownDepth < depthLimitM ? "Малая глубина под судном" : null;
+  const offTrack = crossTrack && crossTrack.distanceNm > xtdNm;
 
-  const addWaypoint = (event: MouseEvent<SVGSVGElement>) => {
-    if (!routeEdit) return;
-    const rect = event.currentTarget.getBoundingClientRect();
-    const px = (event.clientX - rect.left) * WIDTH / rect.width;
-    const py = (event.clientY - rect.top) * HEIGHT / rect.height;
-    const eastNm = ship.eastNm + (px - CENTER_X) / (SCALE * chartScale);
-    const northNm = ship.northNm + (CENTER_Y - py) / (SCALE * chartScale);
+  const svgPoint = (event: MouseEvent<SVGSVGElement> | PointerEvent<SVGSVGElement>) => {
+    const matrix = event.currentTarget.getScreenCTM();
+    return matrix ? new DOMPoint(event.clientX, event.clientY).matrixTransform(matrix.inverse()) : null;
+  };
+
+  const mapClick = (event: MouseEvent<SVGSVGElement>) => {
+    if (pointer.current?.moved) {
+      pointer.current = null;
+      return;
+    }
+    const screen = svgPoint(event);
+    if (!screen || screen.x < 0 || screen.x > WIDTH || screen.y < 0 || screen.y > HEIGHT) return;
+    const position = chartScreenToPosition(screen.x, screen.y, chartView);
+    if (!routeEdit) {
+      setInspectPosition(position);
+      return;
+    }
     setRouteStart((current) => current ?? ownPosition);
-    setRoute((current) => [...current, makeWaypoint(current.length + 1, Number(eastNm.toFixed(3)), Number(northNm.toFixed(3)))]);
-    setActiveLegIndex(0);
-    setStatusMessage("Маршрутная точка добавлена. Продолжайте прокладку или отключите режим редактирования.");
+    const waypoint = makeWaypoint(waypointSequence.current++, Number(position.eastNm.toFixed(3)), Number(position.northNm.toFixed(3)));
+    setRoute((current) => [...current, waypoint]);
+    setSelectedWaypointId(waypoint.id);
+    setStatusMessage("Путевая точка добавлена.");
+  };
+
+  const startPan = (event: PointerEvent<SVGSVGElement>) => {
+    if (event.button !== 0) return;
+    pointer.current = null;
+    if (routeEdit) return;
+    const screen = svgPoint(event);
+    if (screen) pointer.current = { id: event.pointerId, x: screen.x, y: screen.y, center, moved: false };
+  };
+
+  const pan = (event: PointerEvent<SVGSVGElement>) => {
+    const drag = pointer.current;
+    const screen = svgPoint(event);
+    if (!drag || drag.id !== event.pointerId || !screen || !event.buttons) return;
+    const dx = screen.x - drag.x;
+    const dy = screen.y - drag.y;
+    if (!drag.moved && Math.hypot(dx, dy) < 7) return;
+    if (!drag.moved) event.currentTarget.setPointerCapture(event.pointerId);
+    drag.moved = true;
+    setMapCenter(chartScreenToPosition(CENTER_X - dx, CENTER_Y - dy, { ...chartView, center: drag.center }));
+  };
+
+  const fitChart = () => {
+    const points = [
+      ...chartAreas.flatMap((area) => area.polygon),
+      ...chartHazards.map((hazard) => hazard.position),
+      ...(importedChart?.contours.flatMap((contour) => contour.points) ?? []),
+      ...(importedChart?.soundings.map((sounding) => sounding.position) ?? []),
+    ];
+    const bounds = points.reduce((box, point) => ({
+      west: Math.min(box.west, point.eastNm), east: Math.max(box.east, point.eastNm),
+      south: Math.min(box.south, point.northNm), north: Math.max(box.north, point.northNm),
+    }), { west: Infinity, east: -Infinity, south: Infinity, north: -Infinity });
+    setHeadUp(false);
+    setMapCenter({ eastNm: (bounds.east + bounds.west) / 2, northNm: (bounds.north + bounds.south) / 2 });
+    setChartScale(Math.min(18, WIDTH * 0.88 / (SCALE * Math.max(0.01, bounds.east - bounds.west)),
+      HEIGHT * 0.88 / (SCALE * Math.max(0.01, bounds.north - bounds.south))));
   };
 
   const removeLastWaypoint = () => {
     if (route.length <= 1) setRouteStart(null);
     setRoute((current) => current.slice(0, -1));
+    setSelectedWaypointId(null);
     setStatusMessage("Последняя маршрутная точка удалена.");
   };
 
@@ -141,7 +218,7 @@ export default function EcdisModule({ ship, targets }: Props) {
       if (index < 0 || destination < 0 || destination >= current.length) return current;
       const next = [...current];
       [next[index], next[destination]] = [next[destination], next[index]];
-      return next.map((point, i) => ({ ...point, id: "WP-" + String(i + 1).padStart(2, "0"), name: "WP " + String(i + 1).padStart(2, "0") }));
+      return next;
     });
   };
 
@@ -174,8 +251,8 @@ ${points}
       const points = routePoints.length ? routePoints : Array.from(xml.getElementsByTagNameNS("*", "wpt"));
       if (!points.length) throw new Error("В GPX нет маршрутных точек");
       const imported = points.map((point, index) => {
-        const lat = Number(point.getAttribute("lat"));
-        const lon = Number(point.getAttribute("lon"));
+        const lat = Number(point.getAttribute("lat") ?? NaN);
+        const lon = Number(point.getAttribute("lon") ?? NaN);
         if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
           throw new Error("Некорректные координаты GPX");
         }
@@ -185,6 +262,7 @@ ${points}
       });
       setRouteStart(ownPosition);
       setRoute(imported);
+      waypointSequence.current = imported.length + 1;
       setActiveLegIndex(0);
       setSelectedWaypointId(null);
       setStatusMessage(`Импортировано маршрутных точек: ${imported.length}.`);
@@ -225,18 +303,23 @@ ${points}
     setOrigin((current) => ({ ...current, [field]: Math.max(field === "latitudeDeg" ? -89.9 : -180, Math.min(field === "latitudeDeg" ? 89.9 : 180, number)) }));
   };
 
-  return <section className="ecdis-workspace">
+  const safetyMessage = [offTrack ? "Выход за пределы XTD" : null, ownAlarm].filter(Boolean).join(" · ");
+  const routeStatus = route.length === 0 ? "Маршрут не задан" : routeAssessment.safe ? "Маршрут проверен" : "Проверьте маршрут";
+  return <section className={dayPalette ? "ecdis-workspace ecdis-day" : "ecdis-workspace"}>
     <div className="ecdis-toolbar">
-      <div className="ecdis-chart-title"><Map size={17}/><div><b>ECDIS · ЭЛЕКТРОННАЯ КАРТА</b><small>{importedChart ? importedChart.name + " · GEOJSON WGS-84" : "TRAINING CHART · NORTH UP · LOCAL TANGENT PLANE"}</small></div></div>
+      <div className="ecdis-chart-title"><Map size={17}/><div><b>ECDIS · ЭЛЕКТРОННАЯ КАРТА</b><small>{importedChart ? importedChart.name + " · GEOJSON WGS-84" : "Учебная акватория · локальная сетка"}</small></div></div>
       <div className="ecdis-toolbar-actions">
-        <span className={routeAssessment.safe ? "ecdis-status safe" : route.length >= 1 ? "ecdis-status danger" : "ecdis-status idle"}>{route.length < 1 ? "ROUTE NOT PLANNED" : routeAssessment.safe ? "ROUTE CHECK OK" : "ROUTE HAZARD"}</span>
-        <button type="button" className={routeEdit ? "ecdis-tool active" : "ecdis-tool"} onClick={() => setRouteEdit((value) => !value)}>{routeEdit ? "ЗАВЕРШИТЬ ПРОКЛАДКУ" : "РЕДАКТИРОВАТЬ МАРШРУТ"}</button>
+        <span className={routeAssessment.safe ? "ecdis-status safe" : route.length >= 1 ? "ecdis-status danger" : "ecdis-status idle"}>{routeStatus}</span>
+        <button type="button" className={routeEdit ? "ecdis-tool active" : "ecdis-tool"} onClick={() => setRouteEdit((value) => !value)}>{routeEdit ? "Завершить прокладку" : "Проложить маршрут"}</button>
       </div>
     </div>
     <div className="ecdis-layout">
       <section className="ecdis-chart-panel">
-        <div className="ecdis-map-meta"><span>DISPLAY: OWN SHIP FOLLOW · {headUp ? "HEAD UP" : "NORTH UP"}</span><span>DEPTH UNITS: METRES</span><span>{importedChart ? "USER CHART" : "SYNTHETIC TRAINING CHART"}</span><span>SCALE 1:{Math.round(50000 / chartScale).toLocaleString("ru-RU")}</span></div>
-        <svg className="ecdis-chart" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} role="img" aria-label="Учебная электронная навигационная карта" onClick={addWaypoint}>
+        <div className="ecdis-map-meta"><span>{mapCenter ? "Свободный обзор" : "По судну"} · {headUp ? "Курс вверху" : "Север вверху"}</span><span>Глубины в метрах</span><span>Ширина поля {(WIDTH / chartView.pixelsPerMile).toFixed(1)} мили</span></div>
+        {safetyMessage && <p className="ecdis-live-warning" role="status">{safetyMessage}</p>}
+        <svg className={"ecdis-chart" + (routeEdit ? " ecdis-plotting" : "")}
+          viewBox={`0 0 ${WIDTH} ${HEIGHT}`} role="img" aria-label="Учебная электронная навигационная карта"
+          onClick={mapClick} onPointerDown={startPan} onPointerMove={pan} onPointerCancel={() => { pointer.current = null; }}>
           <defs>
             <pattern id="ecdis-grid" width={SCALE} height={SCALE} patternUnits="userSpaceOnUse">
               <path d={`M ${SCALE} 0 L 0 0 0 ${SCALE}`} fill="none" stroke="#31505a" strokeWidth="1"/>
@@ -245,35 +328,54 @@ ${points}
               <path d="M0 12 L12 0" stroke="#6d7354" strokeWidth="1" opacity=".35"/>
             </pattern>
           </defs>
-          <rect width={WIDTH} height={HEIGHT} fill="#071a22"/>
+          <rect width={WIDTH} height={HEIGHT} className="ecdis-uncovered-water"/>
           <g transform={mapTransform}>
             <rect x="-10000" y="-10000" width="20000" height="20000" fill="url(#ecdis-grid)"/>
             {Array.from({ length: 25 }, (_, index) => index - 12).map((east) => <text key={"e"+east} x={CENTER_X + east * SCALE + 3} y="16" className="ecdis-grid-label">{east} E</text>)}
             {Array.from({ length: 18 }, (_, index) => index - 9).map((north) => <text key={"n"+north} x="4" y={CENTER_Y - north * SCALE - 3} className="ecdis-grid-label">{north} N</text>)}
-            {chartAreas.filter((area) => area.kind === "charted").map((area) => <g key={area.id}><path d={polygonPath(area.polygon, area.holes)} fillRule="evenodd" className="ecdis-charted-water"/><text x={toScreen(0,0).x+10} y={toScreen(0,0).y-12} className="ecdis-depth-label">{area.depthM?.toFixed(1)} m · CHARTED</text></g>)}
-            {chartAreas.filter((area) => area.kind === "land").map((area) => <g key={area.id}><path d={polygonPath(area.polygon, area.holes)} fillRule="evenodd" className="ecdis-land"/><path d={polygonPath(area.polygon, area.holes)} fill="url(#ecdis-land-pattern)" fillRule="evenodd"/></g>)}
-            {showDepths && chartAreas.filter((area) => area.kind === "shallow").map((area) => <g key={area.id}><path d={polygonPath(area.polygon, area.holes)} fillRule="evenodd" className={area.depthM !== undefined && area.depthM < safetyDepthM ? "ecdis-shallow ecdis-depth-danger" : area.depthM !== undefined && area.depthM < safetyContourM ? "ecdis-shallow ecdis-depth-safety" : "ecdis-shallow"}/><text x={toScreen(area.polygon[0].eastNm, area.polygon[0].northNm).x+8} y={toScreen(area.polygon[0].eastNm, area.polygon[0].northNm).y-6} className="ecdis-depth-label">{area.depthM?.toFixed(1)} m · {area.name}</text></g>)}
-            {showDepths && importedChart?.contours.map((contour) => <polyline key={contour.id} points={polygonPoints(contour.points)} className="ecdis-imported-contour"><title>{contour.depthM.toFixed(1)} m</title></polyline>)}\n            {showDepths && importedChart?.soundings.map((sounding) => { const p=toScreen(sounding.position.eastNm,sounding.position.northNm); return <g key={sounding.id} className="ecdis-imported-sounding"><circle cx={p.x} cy={p.y} r="2"/><text x={p.x+4} y={p.y-3}>{sounding.depthM.toFixed(1)}</text></g>; })}\n            {showHazards && chartHazards.map((hazard) => { const point = toScreen(hazard.position.eastNm, hazard.position.northNm); return <g key={hazard.id}><circle cx={point.x} cy={point.y} r={hazard.radiusNm*SCALE} className="ecdis-hazard-zone"/><path d={`M ${point.x-8} ${point.y-8} L ${point.x+8} ${point.y+8} M ${point.x+8} ${point.y-8} L ${point.x-8} ${point.y+8}`} className="ecdis-hazard-mark"/><text x={point.x+12} y={point.y-10} className="ecdis-hazard-label">{hazard.name}</text></g>; })}
+            {depthAreas.map((area) => {
+              const p = toScreen(area.polygon[0].eastNm, area.polygon[0].northNm);
+              const depthClass = classifyDepth(area.depthM ?? null, depthDisplay);
+              return <g key={area.id}>
+                <path d={polygonPath(area.polygon, area.holes)} fillRule="evenodd" className={`ecdis-area ecdis-area-${depthClass}`}/>
+                {showDepths && area.depthM !== undefined && area.kind !== "charted" &&
+                  <text x={p.x+8} y={p.y-6} className="ecdis-depth-label">{area.depthM.toFixed(1)} м · {area.name}</text>}
+              </g>;
+            })}
+            <rect x="-10000" y="-10000" width="20000" height="20000" fill="url(#ecdis-grid)" opacity=".25" pointerEvents="none"/>
+            {chartAreas.filter((area) => area.kind === "land").map((area) => <path key={area.id} d={polygonPath(area.polygon, area.holes)} fillRule="evenodd" className="ecdis-land"/>)}
+            {importedChart?.contours.map((contour) => {
+              const isSafety = contour.depthM === displayedContour;
+              return (showDepths || isSafety) && <polyline key={contour.id} points={polygonPoints(contour.points)} className={isSafety ? "ecdis-imported-contour ecdis-safety-contour" : "ecdis-imported-contour"}><title>{contour.depthM.toFixed(1)} м</title></polyline>;
+            })}
+            {showDepths && importedChart?.soundings.map((sounding) => {
+              const p = toScreen(sounding.position.eastNm, sounding.position.northNm);
+              return <g key={sounding.id} className={sounding.depthM < depthLimitM ? "ecdis-imported-sounding ecdis-sounding-danger" : "ecdis-imported-sounding"}><circle cx={p.x} cy={p.y} r="2"/><text x={p.x+4} y={p.y-3}>{sounding.depthM.toFixed(1)}</text></g>;
+            })}
+            {chartHazards.map((hazard) => { const point = toScreen(hazard.position.eastNm, hazard.position.northNm); return <g key={hazard.id}><circle cx={point.x} cy={point.y} r={hazard.radiusNm*SCALE} className="ecdis-hazard-zone"/><path d={`M ${point.x-8} ${point.y-8} L ${point.x+8} ${point.y+8} M ${point.x+8} ${point.y-8} L ${point.x-8} ${point.y+8}`} className="ecdis-hazard-mark"/><text x={point.x+12} y={point.y-10} className="ecdis-hazard-label">{hazard.name}</text></g>; })}
             {monitoringRoute.length > 1 && <polyline points={polygonPoints(monitoringRoute)} className="ecdis-route-halo"/>}
             {monitoringRoute.length > 1 && <polyline points={polygonPoints(monitoringRoute)} className="ecdis-route-line"/>}
             {activeNavigation && <line x1={toScreen(activeNavigation.from.eastNm,activeNavigation.from.northNm).x} y1={toScreen(activeNavigation.from.eastNm,activeNavigation.from.northNm).y} x2={toScreen(activeNavigation.to.eastNm,activeNavigation.to.northNm).x} y2={toScreen(activeNavigation.to.eastNm,activeNavigation.to.northNm).y} className="ecdis-active-leg"/>}
-            {monitoringRoute.length > 2 && monitoringRoute.slice(1,-1).map((point,index) => {
-              const incoming=bearingDeg(route[index],point);
-              const outgoing=bearingDeg(point,route[index+2]);
-              const delta=((outgoing-incoming+540)%360)-180;
-              const distance=calculateWheelOverDistanceNm(ship.speedKn,plannedRotDegPerMin,delta);
-              if (distance===null || distance<=0) return null;
-              const wol={eastNm:point.eastNm-Math.sin(incoming*Math.PI/180)*distance,northNm:point.northNm-Math.cos(incoming*Math.PI/180)*distance};
-              const p=toScreen(wol.eastNm,wol.northNm);
+            {turns.map(({point, bearing, distance}) => {
+              if (distance === null || distance <= 0) return null;
+              const angle = bearing * Math.PI / 180;
+              const p = toScreen(point.eastNm - Math.sin(angle) * distance, point.northNm - Math.cos(angle) * distance);
               return <g key={"wol-"+point.id} className="ecdis-wheel-over"><circle cx={p.x} cy={p.y} r="7"/><text x={p.x+9} y={p.y-7}>WOL</text></g>;
             })}
-            {crossTrack && <circle cx={toScreen(crossTrack.nearestPoint.eastNm,crossTrack.nearestPoint.northNm).x} cy={toScreen(crossTrack.nearestPoint.eastNm,crossTrack.nearestPoint.northNm).y} r={xtdNm*SCALE} className="ecdis-xtd-limit"/>}
+            {activeNavigation && [-1, 1].map((side) => {
+              const { from, to, legLengthNm } = activeNavigation;
+              const dx = ((to.northNm - from.northNm) / legLengthNm) * xtdNm * side;
+              const dy = -((to.eastNm - from.eastNm) / legLengthNm) * xtdNm * side;
+              const start = toScreen(from.eastNm + dx, from.northNm + dy);
+              const end = toScreen(to.eastNm + dx, to.northNm + dy);
+              return <line key={side} x1={start.x} y1={start.y} x2={end.x} y2={end.y} className="ecdis-xtd-limit"/>;
+            })}
             {crossTrack && <line x1={toScreen(ownPosition.eastNm,ownPosition.northNm).x} y1={toScreen(ownPosition.eastNm,ownPosition.northNm).y} x2={toScreen(crossTrack.nearestPoint.eastNm,crossTrack.nearestPoint.northNm).x} y2={toScreen(crossTrack.nearestPoint.eastNm,crossTrack.nearestPoint.northNm).y} className="ecdis-xte-line"/>}
             {route.map((point,index) => { const p=toScreen(point.eastNm,point.northNm); return <g key={point.id} className="ecdis-waypoint" onClick={(event)=>{event.stopPropagation();setSelectedWaypointId(point.id);}}><circle cx={p.x} cy={p.y} r="9"/><text x={p.x+12} y={p.y-10}>{index+1}</text></g>; })}
             {targets.map((target) => { const p=toScreen(target.xNm,target.yNm); return <g key={target.id} className="ecdis-target"><path d={`M ${p.x} ${p.y-8} L ${p.x+7} ${p.y+7} L ${p.x-7} ${p.y+7} Z`}/><text x={p.x+11} y={p.y+4}>{target.id}</text></g>; })}
             {(() => { const p=toScreen(ownPosition.eastNm,ownPosition.northNm); return <g className="ecdis-own-ship" transform={`translate(${p.x} ${p.y}) rotate(${ship.headingDeg})`}><path d="M0 -15 L8 11 L0 7 L-8 11 Z"/><circle r="19"/></g>; })()}
           </g>
-          <g transform={headUp ? `rotate(${ship.headingDeg} 945 50)` : undefined}><path d="M 945 75 L 945 28 M 935 42 L 945 28 L 955 42" className="ecdis-north-arrow"/><text x="945" y="92" textAnchor="middle" className="ecdis-north-label">N</text></g>
+          <g transform={headUp ? `rotate(${-ship.headingDeg} 945 54)` : undefined}><path d="M 945 73 L 945 29 M 935 42 L 945 29 L 955 42" className="ecdis-north-arrow"/><text x="945" y="22" textAnchor="middle" className="ecdis-north-label">N</text></g>
           <rect x="10" y="10" width="190" height="42" className="ecdis-map-readout-bg"/>
           <text x="20" y="27" className="ecdis-map-readout">OWN SHIP · {ship.headingDeg.toFixed(0)}°T</text>
           <text x="20" y="42" className="ecdis-map-readout">{ship.speedKn.toFixed(1)} kn · {formatCoordinate(geoOwn.latitudeDeg,true)}</text>
@@ -283,12 +385,15 @@ ${points}
         <div className="ecdis-map-legend"><span><i className="ecdis-legend-own"/>Своё судно</span><span><i className="ecdis-legend-target"/>Цель</span><span><i className="ecdis-legend-route"/>Маршрут</span><span><i className="ecdis-legend-danger"/>Опасность</span><span><i className="ecdis-legend-shallow"/>Малая глубина</span></div>
         <div className="ecdis-map-actions">
           <button type="button" className="ecdis-tool" onClick={() => chartFileInput.current?.click()}>ЗАГРУЗИТЬ GEOJSON</button>{importedChart && <button type="button" className="ecdis-tool" onClick={() => {setChartSource(null);setStatusMessage("Возвращена учебная карта.");}}>УЧЕБНАЯ КАРТА</button>}<input ref={chartFileInput} type="file" accept=".geojson,.json,application/geo+json,application/json" multiple hidden onChange={importChartGeoJson}/>
-          <button type="button" className="ecdis-tool" onClick={() => setHeadUp((value)=>!value)}>{headUp ? "HEAD UP" : "NORTH UP"}</button>
-          <button type="button" className="ecdis-tool" onClick={() => setChartScale((value)=>Math.min(1.6,Number((value+0.1).toFixed(1))))}>УВЕЛИЧИТЬ</button>
-          <button type="button" className="ecdis-tool" onClick={() => setChartScale((value)=>Math.max(0.7,Number((value-0.1).toFixed(1))))}>УМЕНЬШИТЬ</button>
-          <button type="button" className={showDepths ? "ecdis-tool active" : "ecdis-tool"} onClick={() => setShowDepths((value)=>!value)}>ГЛУБИНЫ</button>
-          <button type="button" className={showHazards ? "ecdis-tool active" : "ecdis-tool"} onClick={() => setShowHazards((value)=>!value)}>ОПАСНОСТИ</button>
+          <button type="button" className="ecdis-tool" aria-pressed={headUp} onClick={() => setHeadUp(!headUp)}>{headUp ? "Курс вверху" : "Север вверху"}</button>
+          <button type="button" className="ecdis-tool" aria-label="Приблизить карту" disabled={chartScale >= 18} onClick={() => setChartScale(Math.min(18, chartScale * 1.45))}><Plus size={16}/></button>
+          <button type="button" className="ecdis-tool" aria-label="Отдалить карту" disabled={chartScale <= 0.25} onClick={() => setChartScale(Math.max(0.25, chartScale / 1.45))}><Minus size={16}/></button>
+          <button type="button" className="ecdis-tool" onClick={() => setMapCenter(null)}><Crosshair size={15}/>К судну</button>
+          <button type="button" className="ecdis-tool" onClick={fitChart}>Вся карта</button>
+          <button type="button" className="ecdis-tool" aria-pressed={showDepths} onClick={() => setShowDepths(!showDepths)}>Отметки глубин</button>
+          <button type="button" className="ecdis-tool" aria-pressed={!dayPalette} onClick={() => setDayPalette(!dayPalette)}>{dayPalette ? "День" : "Ночь"}</button>
         </div>
+        {inspectPosition && <p className="ecdis-inspection">Точка на карте: {inspectPosition.eastNm.toFixed(3)} E / {inspectPosition.northNm.toFixed(3)} N · {inspectedDepth === null ? "глубина неизвестна" : `глубина ${inspectedDepth.toFixed(1)} м`}</p>}
       </section>
       <aside className="ecdis-side-panel">
         <section className="ecdis-data-block">
@@ -330,23 +435,19 @@ ${points}
           {selectedWaypoint && <div className="ecdis-selected-waypoint"><b>{selectedWaypoint.name}</b>
             <label className="ecdis-setting"><span>E, NM</span><input type="number" step="0.001" value={selectedWaypoint.eastNm} onChange={(event)=>updateWaypoint(selectedWaypoint.id,"eastNm",event.target.value)}/></label>
             <label className="ecdis-setting"><span>N, NM</span><input type="number" step="0.001" value={selectedWaypoint.northNm} onChange={(event)=>updateWaypoint(selectedWaypoint.id,"northNm",event.target.value)}/></label>
-            <div className="ecdis-route-actions"><button type="button" className="ecdis-tool" onClick={()=>moveWaypoint(selectedWaypoint.id,-1)}>ВЫШЕ</button><button type="button" className="ecdis-tool" onClick={()=>moveWaypoint(selectedWaypoint.id,1)}>НИЖЕ</button><button type="button" className="ecdis-tool" onClick={()=>{if(route.length<=1)setRouteStart(null);setRoute((current)=>current.filter((point)=>point.id!==selectedWaypoint.id).map((point,index)=>({...point,id:"WP-"+String(index+1).padStart(2,"0"),name:"WP "+String(index+1).padStart(2,"0")})));}}>УДАЛИТЬ WP</button></div>
+            <div className="ecdis-route-actions"><button type="button" className="ecdis-tool" onClick={()=>moveWaypoint(selectedWaypoint.id,-1)}>ВЫШЕ</button><button type="button" className="ecdis-tool" onClick={()=>moveWaypoint(selectedWaypoint.id,1)}>НИЖЕ</button><button type="button" className="ecdis-tool" onClick={()=>{if(route.length<=1)setRouteStart(null);setRoute((current)=>current.filter((point)=>point.id!==selectedWaypoint.id));}}>УДАЛИТЬ WP</button></div>
           </div>}
-          {monitoringRoute.length > 2 && <div className="ecdis-selected-waypoint"><b>WHEEL-OVER ESTIMATE</b><span>ROT {plannedRotDegPerMin.toFixed(0)}°/min · SOG {ship.speedKn.toFixed(1)} kn</span>{monitoringRoute.slice(1, -1).map((point, index) => {
-            const incoming = bearingDeg(route[index], point);
-            const outgoing = bearingDeg(point, route[index + 2]);
-            const delta = ((outgoing - incoming + 540) % 360) - 180;
-            const wheelOver = calculateWheelOverDistanceNm(ship.speedKn, plannedRotDegPerMin, delta);
-            return <small key={point.id}>{point.name}: {wheelOver === null ? "—" : wheelOver.toFixed(3) + " NM before WP"} · ΔC {Math.abs(delta).toFixed(0)}°</small>;
-          })}</div>}
-
+          {turns.length > 0 && <div className="ecdis-selected-waypoint"><b>Точки начала поворота</b>
+            {turns.map(({point, delta, distance}) => <small key={point.id}>{point.name}: {distance === null ? "—" : `${distance.toFixed(3)} мили до точки`} · поворот {Math.abs(delta).toFixed(0)}°</small>)}
+          </div>}
         </section>
         <section className="ecdis-data-block">
           <div className="ecdis-block-heading"><span>SAFETY CHECK</span><b>ПРОВЕРКА БЕЗОПАСНОСТИ</b></div>
-          <div className={routeAssessment.safe && requiredDepthM >= safetyDepthM ? "ecdis-safety-box safe" : "ecdis-safety-box danger"}>
-            <b>{route.length<1?"НЕДОСТАТОЧНО ДАННЫХ":routeAssessment.safe?"ОПАСНОСТИ НЕ ОБНАРУЖЕНЫ":"ОБНАРУЖЕНЫ ОПАСНОСТИ"}</b>
-            <span>Требуемая глубина: {requiredDepthM.toFixed(1)} м · Safety depth: {safetyDepthM.toFixed(1)} м · контуры {safetyContourM.toFixed(1)}/{shallowContourM.toFixed(1)} м · минимум на маршруте: {routeAssessment.minimumChartedDepthM === null ? "нет данных" : routeAssessment.minimumChartedDepthM.toFixed(1) + " м"}</span>
-            {requiredDepthM < safetyDepthM && <small>Safety depth выше расчётной требуемой глубины: проверьте настройки.</small>}
+          <div className={routeAssessment.safe ? "ecdis-safety-box safe" : "ecdis-safety-box danger"}>
+            <b>{route.length < 1 ? "Маршрут не задан" : routeAssessment.safe ? "Пересечений не выявлено" : "Есть предупреждения"}</b>
+            <span>Требуемая глубина: {requiredDepthM.toFixed(1)} м · Порог проверки: {depthLimitM.toFixed(1)} м · минимум на маршруте: {routeAssessment.minimumChartedDepthM === null ? "нет данных" : routeAssessment.minimumChartedDepthM.toFixed(1) + " м"}</span>
+            {importedChart && <small>Показанная безопасная изобата: {displayedContour === null ? "нет подходящей изобаты в данных" : `${displayedContour.toFixed(1)} м`}</small>}
+            <small>Проверка по оси маршрута. Линии XTD показывают предел поперечного отклонения.</small>
 
             {routeAssessment.warnings.length ? routeAssessment.warnings.map((warning,index)=><small key={index}>{warning}</small>) : <small>Проверка выполнена по имеющимся данным учебной карты.</small>}
           </div>
@@ -359,6 +460,6 @@ ${points}
         </section>
       </aside>
     </div>
-    <div className="ecdis-statusbar"><span><Anchor size={13}/> ECDIS TRAINING MODE</span><span>{route.length} WAYPOINTS · {legs.length} LEGS</span><span>{targets.length} RADAR TARGETS OVERLAID</span><span>{statusMessage}</span></div>
+    <div className="ecdis-statusbar"><span><Anchor size={13}/> ECDIS TRAINING MODE</span><span>{route.length} WAYPOINTS · {legs.length} LEGS</span><span>{targets.length} учебных целей</span><span>{statusMessage}</span></div>
   </section>;
 }

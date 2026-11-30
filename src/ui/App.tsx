@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { Anchor, Gauge, RotateCcw, Ship, Waves, Target } from "lucide-react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { Anchor, Binoculars, ClipboardList, Flag, Pause, Play, RotateCcw, Target } from "lucide-react";
 import { advanceFixedSteps } from "../core/simulationEngine";
 import { advanceVessel, calculateCpa, velocityFromCourse, type VesselState } from "../core/navigation";
 import { motionVectorToRadar, projectRelativePosition, type RadarVectorMode } from "../core/radar";
@@ -13,12 +13,19 @@ import { assessColregEncounter, evaluateColregManeuver, type Tack } from "../cor
 import type { ColregVesselKind } from "../core/colregSignals";
 import { getLightVisibilityMinimums, getRestrictedVisibilitySignal, getSoundSignals, LIGHT_DEFINITIONS } from "../core/colregSignals";
 import { COLREG_RULES } from "../core/colregRules";
+import { createObservations, observeRanges } from "../core/trainingRun";
 import EcdisModule from "./EcdisModule";
+import TrainingDialog from "./TrainingDialog";
+
+const BridgeView = lazy(() => import("./BridgeView"));
 
 const STEP_SECONDS = 0.1;
-const RADAR_RANGE_NM = 3;
+const RADAR_RANGE_NM = DEFAULT_RADAR_CONFIG.maximumRangeNm;
 const RADAR_CENTER = 250;
-const RADAR_RADIUS_PX = 220;
+const RADAR_RADIUS_PX = 235;
+const RADAR_RINGS = [0.25, 0.5, 0.75, 1];
+const SIMULATION_RATES = [1, 5, 15, 30];
+const OWN_START_POSITION = { xNm: 0, yNm: 0 };
 
 const COLREG_VESSEL_OPTIONS: Array<{ value: ColregVesselKind; label: string }> = [
   { value: "power-driven", label: "Механическое судно" },
@@ -37,7 +44,7 @@ const COLREG_VESSEL_OPTIONS: Array<{ value: ColregVesselKind; label: string }> =
 ];
 
 function formatTime(seconds: number) {
-  const total = Math.floor(seconds);
+  const total = Math.floor(seconds + 1e-7);
   const pad = (n: number) => String(n).padStart(2, "0");
   return pad(Math.floor(total / 3600)) + ":" + pad(Math.floor((total % 3600) / 60)) + ":" + pad(total % 60);
 }
@@ -45,12 +52,12 @@ function formatTime(seconds: number) {
 function formatMinutes(minutes: number | null) {
   if (minutes === null || !Number.isFinite(minutes)) return "—";
   const sign = minutes < 0 ? "−" : "";
-  const absolute = Math.abs(minutes);
-  return sign + Math.floor(absolute) + "m " + Math.round((absolute % 1) * 60) + "s";
+  const totalSeconds = Math.round(Math.abs(minutes) * 60);
+  return sign + Math.floor(totalSeconds / 60) + "m " + String(totalSeconds % 60).padStart(2, "0") + "s";
 }
 
 function createScenarioShipState(scenario: EncounterScenario): ShipDynamicsState {
-  const throttlePercent = (scenario.ownShip.speedKn / 15) * 100;
+  const throttlePercent = (scenario.ownShip.speedKn / DEFAULT_SHIP_PARAMETERS.maxSpeedKn) * 100;
   return {
     ...INITIAL_SHIP_STATE,
     headingDeg: scenario.ownShip.courseDeg,
@@ -65,11 +72,14 @@ function Metric({ label, value }: { label: string; value: string }) {
 
 export default function App() {
   const [selectedScenarioId, setSelectedScenarioId] = useState(ENCOUNTER_SCENARIOS[0].id);
-  const [scenarioDialogOpen, setScenarioDialogOpen] = useState(false);
+  const [trainingDialog, setTrainingDialog] = useState<"scenarios" | "report" | null>(null);
+  const [finished, setFinished] = useState(false);
+  const [scenarioRun, setScenarioRun] = useState(0);
+  const [simulationRate, setSimulationRate] = useState(1);
   const [activeScenario, setActiveScenario] = useState<EncounterScenario>(ENCOUNTER_SCENARIOS[0]);
   const [ship, setShip] = useState<ShipDynamicsState>(() => createScenarioShipState(ENCOUNTER_SCENARIOS[0]));
   const [running, setRunning] = useState(false);
-  const [activeTab, setActiveTab] = useState<"radar" | "ecdis">("radar");
+  const [activeTab, setActiveTab] = useState<"radar" | "ecdis" | "bridge">("radar");
   const [autopilot, setAutopilot] = useState<AutopilotState>(() => createAutopilotState());
   const [eblBearingDeg, setEblBearingDeg] = useState(0);
   const [vrmRangeNm, setVrmRangeNm] = useState(1.5);
@@ -98,7 +108,7 @@ export default function App() {
   const [colregOwnMotorUnderSail, setColregOwnMotorUnderSail] = useState(false);
   const [colregTargetMotorUnderSail, setColregTargetMotorUnderSail] = useState(false);
   const [colregOwnWigOnSurface, setColregOwnWigOnSurface] = useState(false);
-  const [colregOwnMakingWay, setColregOwnMakingWay] = useState(false);
+  const [colregOwnMakingWay, setColregOwnMakingWay] = useState(ENCOUNTER_SCENARIOS[0].ownShip.speedKn > 0);
   const [colregTargetMakingWay, setColregTargetMakingWay] = useState(true);
   const [colregTargetWigOnSurface, setColregTargetWigOnSurface] = useState(false);
   const [colregOwnSeaplaneOnWater, setColregOwnSeaplaneOnWater] = useState(false);
@@ -122,6 +132,8 @@ export default function App() {
   const [colregTargetWindwardOfOwn, setColregTargetWindwardOfOwn] = useState("unknown");
   const [colregOwnOvertakingNotClear, setColregOwnOvertakingNotClear] = useState(false);
   const [colregTargetOvertakingNotClear, setColregTargetOvertakingNotClear] = useState(false);
+  const [observations, setObservations] = useState(() => createObservations(OWN_START_POSITION, targets));
+  const observationsRef = useRef(observations);
   const shipRef = useRef<ShipDynamicsState>(ship);
   const autopilotRef = useRef<AutopilotState>(autopilot);
   const targetsRef = useRef<VesselState[]>(targets);
@@ -153,13 +165,14 @@ export default function App() {
       if (previousTimestamp === null) {
         previousTimestamp = timestamp;
       } else {
-        const elapsedSeconds = (timestamp - previousTimestamp) / 1000;
+        // Ignore long rendering stalls, including time spent in an inactive tab.
+        const elapsedSeconds = Math.min((timestamp - previousTimestamp) / 1000, 0.25) * simulationRate;
         previousTimestamp = timestamp;
 
         // Advance own ship and all traffic in one shared fixed-step clock.
         // This prevents the two sets of vessels from ever accumulating different time.
         const result = advanceFixedSteps(
-          { ownShip: shipRef.current, autopilot: autopilotRef.current, targets: targetsRef.current, tracks: tracksRef.current, arpa: arpaTracksRef.current, radarMeasurements: radarMeasurementsRef.current, radarScan: radarScanClockRef.current },
+          { ownShip: shipRef.current, autopilot: autopilotRef.current, targets: targetsRef.current, tracks: tracksRef.current, arpa: arpaTracksRef.current, radarMeasurements: radarMeasurementsRef.current, radarScan: radarScanClockRef.current, observations: observationsRef.current },
           elapsedSeconds,
           accumulatorRef.current,
           STEP_SECONDS,
@@ -187,8 +200,15 @@ export default function App() {
               nextTracks = recordRadarMeasurementTracks(current.tracks, nextMeasurements, 240, { xNm: nextOwnShip.eastNm, yNm: nextOwnShip.northNm });
               nextArpa = updateArpaTracks(current.arpa, nextMeasurements, nextOwnShip.elapsedSeconds, DEFAULT_ARPA_LOST_AFTER_SECONDS);
             }
+            const observations = observeRanges(
+              current.observations,
+              { xNm: nextOwnShip.eastNm, yNm: nextOwnShip.northNm },
+              nextTargets,
+              nextOwnShip.elapsedSeconds,
+            );
             return {
               ownShip: nextOwnShip,
+              observations,
               autopilot: autopilotStep.state,
               targets: nextTargets,
               tracks: nextTracks,
@@ -199,6 +219,7 @@ export default function App() {
           },
         );
 
+        observationsRef.current = result.state.observations;
         shipRef.current = result.state.ownShip;
         autopilotRef.current = result.state.autopilot;
         targetsRef.current = result.state.targets;
@@ -208,6 +229,7 @@ export default function App() {
         radarScanClockRef.current = result.state.radarScan;
         accumulatorRef.current = result.accumulatorSeconds;
         if (result.stepsExecuted > 0) {
+          setObservations(result.state.observations);
           setShip(result.state.ownShip);
           setAutopilot(result.state.autopilot);
           setTargets(result.state.targets);
@@ -222,13 +244,16 @@ export default function App() {
 
     frameId = window.requestAnimationFrame(frame);
     return () => window.cancelAnimationFrame(frameId);
-  }, [running]);
+  }, [running, simulationRate]);
 
-  const loadScenario = () => {
-    const scenario = ENCOUNTER_SCENARIOS.find((item) => item.id === selectedScenarioId);
-    if (!scenario) return;
-    setRunning(false);
+  const previewScenario = ENCOUNTER_SCENARIOS.find((item) => item.id === selectedScenarioId) ?? activeScenario;
+
+  const loadScenario = (scenario: EncounterScenario, startRunning = false) => {
+    setRunning(startRunning);
+    setScenarioRun((run) => run + 1);
+    setFinished(false);
     setSelectedRadarTargetId(null);
+    setTargetInfoTab("multiple");
     accumulatorRef.current = 0;
     const nextShip = createScenarioShipState(scenario);
     const standbyAutopilot = createAutopilotState(nextShip.headingDeg);
@@ -277,6 +302,9 @@ export default function App() {
     const nextTargets = scenario.targets.map((target) => ({ ...target }));
     targetsRef.current = nextTargets;
     setTargets(nextTargets);
+    const nextObservations = createObservations({ xNm: nextShip.eastNm, yNm: nextShip.northNm }, nextTargets);
+    observationsRef.current = nextObservations;
+    setObservations(nextObservations);
     const initialMeasurements = measureRadarContacts({ xNm: nextShip.eastNm, yNm: nextShip.northNm }, nextTargets, 0, 0, DEFAULT_RADAR_CONFIG);
     radarMeasurementsRef.current = initialMeasurements;
     setRadarMeasurements(initialMeasurements);
@@ -288,29 +316,26 @@ export default function App() {
     radarScanClockRef.current = { lastScanSeconds: 0, scanNumber: 0 };
   };
 
-  const reset = () => {
+  const reset = () => loadScenario(activeScenario);
+
+  const toggleSimulation = () => {
+    if (finished) {
+      loadScenario(activeScenario, true);
+    } else {
+      setRunning((value) => !value);
+    }
+  };
+
+  const openScenarios = () => {
     setRunning(false);
-    accumulatorRef.current = 0;
-    const resetShip = createScenarioShipState(activeScenario);
-    const standbyAutopilot = createAutopilotState(resetShip.headingDeg);
-    autopilotRef.current = standbyAutopilot;
-    setAutopilot(standbyAutopilot);
-    setTrialCourseDeg(activeScenario.ownShip.courseDeg);
-    setTrialSpeedKn(activeScenario.ownShip.speedKn);
-    shipRef.current = resetShip;
-    setShip(resetShip);
-    const resetTargets = activeScenario.targets.map((target) => ({ ...target }));
-    targetsRef.current = resetTargets;
-    setTargets(resetTargets);
-    const initialMeasurements = measureRadarContacts({ xNm: resetShip.eastNm, yNm: resetShip.northNm }, resetTargets, 0, 0, DEFAULT_RADAR_CONFIG);
-    radarMeasurementsRef.current = initialMeasurements;
-    setRadarMeasurements(initialMeasurements);
-    const resetTracks = createRadarMeasurementTrackHistory(initialMeasurements, { xNm: resetShip.eastNm, yNm: resetShip.northNm });
-    tracksRef.current = resetTracks;
-    setTracks(resetTracks);
-    arpaTracksRef.current = {};
-    setArpaTracks({});
-    radarScanClockRef.current = { lastScanSeconds: 0, scanNumber: 0 };
+    setSelectedScenarioId(activeScenario.id);
+    setTrainingDialog("scenarios");
+  };
+
+  const finishRun = () => {
+    setRunning(false);
+    setFinished(true);
+    setTrainingDialog("report");
   };
 
   const acquireTarget = (targetId: string) => {
@@ -422,57 +447,106 @@ export default function App() {
 
     <section className="workspace">
       <header className="topbar transas-topbar">
-        <div className="equipment-brand"><span className="equipment-mark">O</span><div><b>OPENOOW</b><small>MARITIME NAVIGATION SIMULATOR</small></div></div>
-        <div className="equipment-title"><strong>{activeTab === "radar" ? "RADAR / ARPA" : "ECDIS"}</strong><span>{activeTab === "radar" ? activeScenario.title : "ЭЛЕКТРОННАЯ КАРТА И ПЛАНИРОВАНИЕ МАРШРУТА"}</span></div>
-        <div className="header-actions">{activeTab === "radar" && <button type="button" className="header-key" onClick={() => setScenarioDialogOpen(true)}>СЦЕНАРИЙ</button>}<div className={running ? "status live" : "status"}><i/>{running ? "SIM RUNNING" : "SIM PAUSED"}</div></div>
+        <div className="equipment-brand"><span className="equipment-mark"><Anchor size={17} aria-hidden="true"/></span><div><h1>OpenOOW</h1><small>Тренажёр судовождения</small></div></div>
+        <div className={running ? "status live" : "status"} role="status"><i aria-hidden="true"/>{finished ? "Завершено" : running ? "Идёт симуляция" : ship.elapsedSeconds > 0 ? "На паузе" : "Готов к запуску"}</div>
       </header>
       <div className="instrument-strip">
         <span><small>HDG</small><b>{ship.headingDeg.toFixed(0)}°T</b></span>
         <span><small>SPD</small><b>{ship.speedKn.toFixed(1)} kn</b></span>
         <span><small>ROT</small><b>{(ship.yawRateDegPerSec*60).toFixed(1)}°/min</b></span>
-        {activeTab === "radar" ? <><span><small>RANGE</small><b>{RADAR_RANGE_NM.toFixed(1)} NM</b></span><span><small>SCAN</small><b>2.5 s</b></span></> : <><span><small>POSITION E</small><b>{ship.eastNm.toFixed(2)} NM</b></span><span><small>POSITION N</small><b>{ship.northNm.toFixed(2)} NM</b></span></>}
+        {activeTab === "radar" ? <><span><small>RANGE</small><b>{RADAR_RANGE_NM.toFixed(1)} NM</b></span><span><small>SCAN</small><b>{DEFAULT_RADAR_CONFIG.scanIntervalSeconds} s</b></span></> : <><span><small>POSITION E</small><b>{ship.eastNm.toFixed(2)} NM</b></span><span><small>POSITION N</small><b>{ship.northNm.toFixed(2)} NM</b></span></>}
         <span><small>TIME</small><b>{formatTime(ship.elapsedSeconds)}</b></span>
       </div>
-      <nav className="module-tabs" aria-label="Навигационные модули">
-        <button type="button" className={activeTab === "radar" ? "module-tab active" : "module-tab"} onClick={() => setActiveTab("radar")}><Target size={14}/> RADAR / ARPA</button>
-        <button type="button" className={activeTab === "ecdis" ? "module-tab active" : "module-tab"} onClick={() => setActiveTab("ecdis")}><Anchor size={14}/> ECDIS</button>
-      </nav>
-      <div className="module-view" hidden={activeTab !== "radar"}>{scenarioDialogOpen && <div className="dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setScenarioDialogOpen(false); }}>
-        <section className="scenario-dialog" role="dialog" aria-modal="true" aria-labelledby="scenario-dialog-title">
-          <div className="dialog-heading"><div><span className="eyebrow">TRAINING SCENARIOS</span><h2 id="scenario-dialog-title">Выбор учебной ситуации</h2></div><button type="button" className="dialog-close" onClick={() => setScenarioDialogOpen(false)} aria-label="Закрыть">×</button></div>
-          <label className="dialog-label" htmlFor="scenario-select">Сценарий</label>
-          <div className="scenario-select-row">
-            <select id="scenario-select" aria-label="Выбрать сценарий" value={selectedScenarioId} onChange={(event) => setSelectedScenarioId(event.target.value)}>
-              {ENCOUNTER_SCENARIOS.map((scenario) => <option key={scenario.id} value={scenario.id}>{scenario.title}</option>)}
+      <section className="training-toolbar" aria-labelledby="training-scenario-title">
+        <div className="training-brief">
+          <span>{activeScenario.category}</span>
+          <h2 id="training-scenario-title">{activeScenario.title}</h2>
+        </div>
+        <div className="training-actions">
+          <button type="button" className="primary" onClick={toggleSimulation}>
+            {running ? <Pause size={16} aria-hidden="true"/> : <Play size={16} aria-hidden="true"/>}
+            {finished ? "Повторить" : running ? "Пауза" : ship.elapsedSeconds > 0 ? "Продолжить" : "Пуск"}
+          </button>
+          <label className="training-speed" htmlFor="simulation-rate"><span>Темп</span>
+            <select id="simulation-rate" value={simulationRate} onChange={(event) => setSimulationRate(Number(event.target.value))}>
+              {SIMULATION_RATES.map((rate) => <option key={rate} value={rate}>×{rate}</option>)}
             </select>
-            <button className="primary" onClick={() => { loadScenario(); setScenarioDialogOpen(false); }}>Загрузить</button>
-          </div>
-          <div className="scenario-description">
-            <b>{activeScenario.title}</b><span>{activeScenario.category}</span>
-            <p>{activeScenario.description}</p>
-            <p><strong>Задача:</strong> {activeScenario.task}</p>
-            <p><strong>Нормативная основа:</strong> {activeScenario.ruleReference}</p>
-            <div className="scenario-facts"><span>Собственный курс: {activeScenario.ownShip.courseDeg.toFixed(0)}° T</span><span>Скорость: {activeScenario.ownShip.speedKn.toFixed(1)} kn</span><span>Видимость: {activeScenario.visibilityNm.toFixed(1)} NM</span></div>
-          </div>
+          </label>
+          <button type="button" className="secondary" onClick={openScenarios}><ClipboardList size={16} aria-hidden="true"/>Сценарии</button>
+          <button type="button" className="secondary" onClick={reset}><RotateCcw size={16} aria-hidden="true"/>Сброс</button>
+          <button type="button" className="secondary" disabled={ship.elapsedSeconds === 0 && !finished} onClick={finished ? () => setTrainingDialog("report") : finishRun}>
+            <Flag size={16} aria-hidden="true"/>{finished ? "Разбор" : "Завершить"}
+          </button>
+        </div>
+      </section>
+      {!finished && ship.elapsedSeconds === 0 && <p className="training-hint">Нажмите «Пуск», выберите отметку на радаре и возьмите её на сопровождение ARPA. Задание доступно в разделе «Сценарии».</p>}
+      <nav className="module-tabs" aria-label="Навигационные модули">
+        <button type="button" className={activeTab === "radar" ? "module-tab active" : "module-tab"} aria-pressed={activeTab === "radar"} onClick={() => setActiveTab("radar")}><Target size={14}/> РЛС / ARPA</button>
+        <button type="button" className={activeTab === "bridge" ? "module-tab active" : "module-tab"} aria-pressed={activeTab === "bridge"} onClick={() => setActiveTab("bridge")}><Binoculars size={14}/> 3D-мостик</button>
+        <button type="button" className={activeTab === "ecdis" ? "module-tab active" : "module-tab"} aria-pressed={activeTab === "ecdis"} onClick={() => setActiveTab("ecdis")}><Anchor size={14}/> ECDIS</button>
+      </nav>
+      {trainingDialog === "scenarios" && <TrainingDialog title="Учебные сценарии" onClose={() => setTrainingDialog(null)}>
+        <label className="training-field" htmlFor="scenario-select">Ситуация
+          <select id="scenario-select" value={selectedScenarioId} onChange={(event) => setSelectedScenarioId(event.target.value)}>
+            {ENCOUNTER_SCENARIOS.map((scenario) => <option key={scenario.id} value={scenario.id}>{scenario.title}</option>)}
+          </select>
+        </label>
+        <section className="training-scenario-preview">
+          <small>{previewScenario.category}</small>
+          <h3>{previewScenario.title}</h3>
+          <p>{previewScenario.description}</p>
+          <p><strong>Задание.</strong> {previewScenario.task}</p>
+          <dl className="training-facts">
+            <div><dt>Курс</dt><dd>{previewScenario.ownShip.courseDeg.toFixed(0)}° T</dd></div>
+            <div><dt>Скорость</dt><dd>{previewScenario.ownShip.speedKn.toFixed(1)} уз</dd></div>
+            <div><dt>Видимость</dt><dd>{previewScenario.visibilityNm.toFixed(1)} мили</dd></div>
+            <div><dt>Цели</dt><dd>{previewScenario.targets.length}</dd></div>
+          </dl>
         </section>
-      </div>}
-      <div className="main-grid radar-console">
-        <aside className="console-rail" aria-label="Функциональные клавиши">
-          <span className="rail-caption">MENU</span>
-          <button type="button" className="console-key" onClick={() => setScenarioDialogOpen(true)}><b>F1</b><span>СЦЕНАРИЙ</span></button>
-          <button type="button" className="console-key" onClick={() => setRunning(value => !value)}><b>F2</b><span>{running ? "ПАУЗА" : "ПУСК"}</span></button>
-          <button type="button" className="console-key" onClick={reset}><b>F3</b><span>СБРОС</span></button>
-          <div className="rail-readout"><small>RANGE</small><strong>3.0</strong><em>NM</em></div>
-          <div className="rail-readout"><small>ORIENT</small><strong>N-UP</strong></div>
-          <div className="rail-spacer"></div>
-          <span className="rail-caption">OPENOOW</span>
-        </aside>
+        <div className="training-dialog-actions">
+          {ship.elapsedSeconds > 0 && <small>Загрузка сбрасывает текущий проход.</small>}
+          <button type="button" className="primary" onClick={() => {
+            loadScenario(previewScenario);
+            setActiveTab("radar");
+            setTrainingDialog(null);
+          }}>Загрузить сценарий</button>
+        </div>
+      </TrainingDialog>}
+      {trainingDialog === "report" && <TrainingDialog title="Разбор прохода" onClose={() => setTrainingDialog(null)}>
+        <section className="training-scenario-preview">
+          <small>{activeScenario.category} · {formatTime(ship.elapsedSeconds)}</small>
+          <h3>{activeScenario.title}</h3>
+          <p>{activeScenario.task}</p>
+        </section>
+        <div className="training-report-table">
+          <table>
+            <caption>Фактические дистанции по модели, морские мили</caption>
+            <thead><tr><th scope="col">Цель</th><th scope="col">Старт</th><th scope="col">Минимум</th><th scope="col">Время минимума</th><th scope="col">Финиш</th></tr></thead>
+            <tbody>{observations.map((observation) => <tr key={observation.id}>
+              <th scope="row">{observation.id}</th>
+              <td>{observation.initialRangeNm.toFixed(3)}</td>
+              <td>{observation.minimumRangeNm.toFixed(3)}</td>
+              <td>{formatTime(observation.minimumAtSeconds)}</td>
+              <td>{observation.currentRangeNm.toFixed(3)}</td>
+            </tr>)}</tbody>
+          </table>
+        </div>
+        <p className="training-report-note">Минимум рассчитан за пройденный отрезок. Если цель всё ещё сближалась в момент завершения, итоговая дистанция расхождения неизвестна.</p>
+        <section className="training-questions">
+          <h3>Контрольные вопросы и ориентиры</h3>
+          <ul>{activeScenario.debrief.map((item) => <li key={item}>{item}</li>)}</ul>
+        </section>
+        <div className="training-dialog-actions">
+          <button type="button" className="primary" onClick={() => { reset(); setActiveTab("radar"); setTrainingDialog(null); }}>Повторить сценарий</button>
+        </div>
+      </TrainingDialog>}
+      <div className="module-view" hidden={activeTab !== "radar"}>
+      <div className="main-grid radar-console training-console">
         <section className="panel radar-panel transas-radar-panel">
-          <div className="panel-heading radar-heading"><div><span className="eyebrow">RADAR / PPI</span><h2>RELATIVE POSITION INDICATOR</h2></div><span className="unit">NORTH UP · {vectorMode.toUpperCase()} · {vectorMinutes} MIN</span></div>
+          <div className="panel-heading radar-heading"><div><span className="eyebrow">RADAR / PPI</span><h2>Индикатор кругового обзора</h2></div><span className="unit">NORTH UP · {vectorMode.toUpperCase()} · {vectorMinutes} MIN</span></div>
           <svg className="radar-view" viewBox="0 0 500 500" role="img" aria-label="Схема взаимного положения судов">
-            <circle cx="250" cy="250" r="235" className="radar-bg"/>
-            {[58,117,176,235].map((r)=><circle key={r} cx="250" cy="250" r={r} className="radar-ring"/>)
-            }
+            <circle cx={x} cy={y} r={RADAR_RADIUS_PX} className="radar-bg"/>
+            {RADAR_RINGS.map((fraction) => <circle key={fraction} cx={x} cy={y} r={RADAR_RADIUS_PX * fraction} className="radar-ring"/>)}
             <path d="M250 15V485 M15 250H485" className="radar-cross"/>
             {Array.from({ length: 12 }, (_, index) => index * 30).map((bearing) => {
               const angle = bearing * Math.PI / 180;
@@ -491,8 +565,9 @@ export default function App() {
               </g>;
             })}
             <g className="range-labels">
-              <text x="258" y="193">0.75</text><text x="258" y="134">1.50</text>
-              <text x="258" y="75">2.25</text><text x="258" y="17">3.00 NM</text>
+              {RADAR_RINGS.map((fraction) => <text key={fraction} x={x + 8} y={y - RADAR_RADIUS_PX * fraction + 2}>
+                {(RADAR_RANGE_NM * fraction).toFixed(2)}{fraction === 1 ? " NM" : ""}
+              </text>)}
             </g>
             <circle cx={x} cy={y} r={vrmRadiusPx} className="vrm-ring"/>
             <path d={"M" + x + " " + y + " L" + eblX + " " + eblY} className="ebl-line"/>
@@ -545,7 +620,9 @@ export default function App() {
             <div className="radar-tool"><div className="control-title"><label htmlFor="ebl-bearing">EBL · Истинный пеленг</label><strong>{eblBearingDeg.toFixed(0)}° T</strong></div><input id="ebl-bearing" type="range" min="0" max="359" step="1" value={eblBearingDeg} onChange={(event) => setEblBearingDeg(Number(event.target.value))}/><div className="range-labels"><span>000°</span><span>359°</span></div></div>
             <div className="radar-tool"><div className="control-title"><label htmlFor="vrm-range">VRM · Дистанция</label><strong>{vrmRangeNm.toFixed(1)} NM</strong></div><input id="vrm-range" type="range" min="0.1" max="3" step="0.1" value={vrmRangeNm} onChange={(event) => setVrmRangeNm(Number(event.target.value))}/><div className="range-labels"><span>0.1 NM</span><span>3.0 NM</span></div></div>
           </div>
-          <div className="radar-selection-panel">
+        </section>
+        <div className="control-column">
+          <section className="panel radar-selection-panel">
             <div className="panel-heading"><div><span className="eyebrow">MANUAL PLOTTING</span><h2>Измерение выбранной цели</h2></div><span className="unit">{selectedMeasurement ? selectedMeasurement.id : "ЦЕЛЬ НЕ ВЫБРАНА"}</span></div>
             {selectedMeasurement ? <>
               <div className="measurement-readouts">
@@ -561,12 +638,22 @@ export default function App() {
                   : <button className="primary arpa-action" onClick={() => acquireTarget(selectedMeasurement.id)}>Захватить ARPA</button>}
               </div>
             </> : <p className="cpa-note">Нажмите на отметку цели на PPI, чтобы получить измеренный истинный пеленг и дистанцию. Для выбора с клавиатуры используйте Tab и Enter.</p>}
-          </div>
-        </section>
-        <div className="control-column">
+          </section>
+          <section className="panel">
+            <div className="panel-heading"><div><span className="eyebrow">МОСТИК</span><h2>Органы управления</h2></div></div>
+            <div className="control-block">
+              <div className="control-title"><label htmlFor="throttle">Телеграф двигателя</label><strong>{Math.round(ship.throttlePercent)}%</strong></div>
+              <input id="throttle" type="range" min="0" max="100" step="1" value={ship.throttlePercent} onChange={(e)=>updateShip(s=>({...s,throttlePercent:Number(e.target.value)}))}/>
+              <div className="range-labels"><span>STOP</span><span>FULL AHEAD</span></div>
+            </div>
+            <div className="control-block">
+              <div className="control-title"><label htmlFor="rudder">Угол руля</label><strong>{ship.rudderDeg.toFixed(0)}°</strong></div>
+              <input id="rudder" type="range" min="-35" max="35" step="1" value={ship.rudderDeg} disabled={autopilot.engaged} onChange={(e)=>updateShip(s=>({...s,rudderDeg:Number(e.target.value)}))}/>
+              <div className="range-labels"><span>35° ЛЕВО</span><span>35° ПРАВО</span></div><div className="actual-rudder">Фактический угол: {ship.actualRudderDeg.toFixed(1)}°</div>
+            </div>
+          </section>
           <section className="panel console-panel target-information-panel">
-            <div className="target-info-topline"><div><span className="eyebrow">ARPA / TARGET DATA</span><h2>Targets Information</h2></div><span className="target-source-indicator">● OWN ARPA</span></div>
-            <div className="target-info-controls"><label>Приоритет <select aria-label="Приоритет источника"><option>ARPA</option></select></label><button type="button" className="target-info-association" title="Сопоставление AIS/ARPA появится после добавления потока AIS">Связь AIS/ARPA</button><label className="target-filter-label">Фильтр AIS <select disabled aria-label="Фильтр AIS"><option>ВЫКЛ. · НЕТ ИСТОЧНИКА AIS</option></select></label></div>
+            <div className="target-info-topline"><div><span className="eyebrow">ARPA / TARGET DATA</span><h2>Данные о целях</h2></div><span className="target-source-indicator">● OWN ARPA</span></div>
             <div className="target-info-titlebar"><span>ИНФОРМАЦИЯ О ЦЕЛЯХ</span><button type="button" className="target-info-menu-trigger" aria-label="Открыть список приборных блоков" aria-expanded={targetInfoMenuOpen} onClick={() => setTargetInfoMenuOpen((open) => !open)}>{targetInfoMenuOpen ? "▲" : "▼"}</button><small>{arpaInfoRows.length} СОПРОВОЖДАЕМЫХ</small></div>
              {targetInfoMenuOpen && <div className="target-info-expanded-blocks" role="menu" aria-label="Выбор приборного блока">
               <button type="button" role="menuitem" className={selectedTargetInfoBlock === "target-info" ? "active" : ""} onClick={() => { setSelectedTargetInfoBlock("target-info"); setTargetInfoMenuOpen(false); }}>TARGET INFORMATION</button>
@@ -580,7 +667,10 @@ export default function App() {
               <button type="button" role="menuitem" className={selectedTargetInfoBlock === "arpa-display" ? "active" : ""} onClick={() => { setSelectedTargetInfoBlock("arpa-display"); setTargetInfoMenuOpen(false); }}>ARPA DISPLAY</button>
               <button type="button" role="menuitem" className={selectedTargetInfoBlock === "autopilot" ? "active" : ""} onClick={() => { setSelectedTargetInfoBlock("autopilot"); setTargetInfoMenuOpen(false); }}>AUTOPILOT</button>
             </div>}
-            {selectedTargetInfoBlock === "target-info" && (
+            {selectedTargetInfoBlock === "target-info" && arpaInfoRows.length === 0 && (
+              <p className="target-info-start">Захватите отметку, чтобы получить параметры движения и прогноз сближения.</p>
+            )}
+            {selectedTargetInfoBlock === "target-info" && arpaInfoRows.length > 0 && (
               <section className="panel console-panel target-info-detail-panel">
                 <div className="panel-heading"><div><span className="eyebrow">OWN ARPA · RADAR TRACK DATA</span><h2>Информация по выбранной цели</h2></div><span className="unit">{arpaInfoRows.length} TGT</span></div>
                 <div className="target-info-tabs" role="tablist" aria-label="Выбор сопровождаемой цели">
@@ -593,7 +683,6 @@ export default function App() {
                       <thead><tr><th>DATA</th>{arpaInfoRows.slice(0, 8).map((row, index) => <th key={row.track.targetId}><button type="button" className={selectedRadarTargetId === row.track.associatedRadarId ? "selected" : ""} onClick={() => { setTargetInfoTab(row.track.targetId); setSelectedRadarTargetId(row.track.associatedRadarId); }}>T{index + 1}</button></th>)}</tr></thead>
                       <tbody>
                         {targetInfoMetricRows.map((metric) => <tr key={metric.label}><th>{metric.label}</th>{metric.values.slice(0, 8).map((value, index) => <td key={arpaInfoRows[index].track.targetId}><button type="button" onClick={() => { setTargetInfoTab(arpaInfoRows[index].track.targetId); setSelectedRadarTargetId(arpaInfoRows[index].track.associatedRadarId); }}>{value}</button></td>)}</tr>)}
-                        {arpaInfoRows.length === 0 && <tr><td colSpan={9} className="target-info-empty">НЕТ ARPA-ЦЕЛЕЙ · ВЫБЕРИТЕ ОТМЕТКУ НА PPI И ВЫПОЛНИТЕ ЗАХВАТ</td></tr>}
                       </tbody>
                     </table>
                   </div>
@@ -820,23 +909,6 @@ export default function App() {
            <div className="target-info-foot"><span>CPA/TCPA · BCR/BCT</span><span>ПЕЛЕНГ: ИСТИННЫЙ</span><span>ИСТОЧНИК: ИЗМЕРЕНИЯ РЛС</span></div>
           </section>
           <section className="panel">
-            <div className="panel-heading"><div><span className="eyebrow">МОСТИК</span><h2>Органы управления</h2></div></div>
-            <div className="control-block">
-              <div className="control-title"><label htmlFor="throttle">Телеграф двигателя</label><strong>{Math.round(ship.throttlePercent)}%</strong></div>
-              <input id="throttle" type="range" min="0" max="100" step="1" value={ship.throttlePercent} onChange={(e)=>updateShip(s=>({...s,throttlePercent:Number(e.target.value)}))}/>
-              <div className="range-labels"><span>STOP</span><span>FULL AHEAD</span></div>
-            </div>
-            <div className="control-block">
-              <div className="control-title"><label htmlFor="rudder">Угол руля</label><strong>{ship.rudderDeg.toFixed(0)}°</strong></div>
-              <input id="rudder" type="range" min="-35" max="35" step="1" value={ship.rudderDeg} disabled={autopilot.engaged} onChange={(e)=>updateShip(s=>({...s,rudderDeg:Number(e.target.value)}))}/>
-              <div className="range-labels"><span>35° ЛЕВО</span><span>35° ПРАВО</span></div><div className="actual-rudder">Фактический угол: {ship.actualRudderDeg.toFixed(1)}°</div>
-            </div>
-            <div className="action-row">
-              <button className="primary" onClick={()=>setRunning(v=>!v)}>{running ? "Пауза" : "Пуск"}</button>
-              <button className="secondary" onClick={reset}><RotateCcw size={15}/>Сброс</button>
-            </div>
-          </section>
-          <section className="panel">
             <div className="panel-heading"><div><span className="eyebrow">ТЕКУЩИЕ ДАННЫЕ</span><h2>Параметры движения</h2></div></div>
             <div className="metrics-grid">
               <Metric label="СКОРОСТЬ" value={ship.speedKn.toFixed(2) + " kn"}/>
@@ -906,12 +978,13 @@ export default function App() {
         </tbody></table></div>
         <p className="cpa-note">Захват выполняется вручную по радиолокационной отметке. Сопровождение использует только завершённые обзоры радара. Lost фиксируется после трёх пропущенных обзоров (7,5 с). При повторном обнаружении той же отметки трек захватывается заново без старой истории. Target Swap выявляется по прогнозируемому положению и однозначному сопоставлению отметок с активными треками; это упрощённая детерминированная модель, а не сертифицированный алгоритм. Trial Manoeuvre пересчитывает CPA/TCPA для заданных пробных курса и скорости, не меняя реальное движение судна. Тревога — учебная, не норматив COLREG.</p>
       </section></details>
-      <details className="data-drawer"><summary>РАЗБОР УЧЕБНОЙ СИТУАЦИИ</summary><section className="panel debrief-panel">
-        <div className="eyebrow">КОНТРОЛЬНЫЕ ВОПРОСЫ</div><h2>Разбор после выполнения</h2>
-        <ul>{activeScenario.debrief.map((item,index)=><li key={index}>{item}</li>)}</ul>
-      </section></details>
       <div className="notice"><b>Ограничение учебной модели:</b> искусственные шумы и пропуски отметок отключены; обзор обновляется каждые 2,5 секунды. Нет моделирования диаграммы направленности антенны, мощности передатчика, отражательной способности, затенения, многолучёвости, Sea/Rain Clutter и ложных целей. Исторический след строится только по реально полученным радиолокационным отметкам; при пропуске обзора новая точка не добавляется. ARPA не является сертифицированным прибором. Сценарии предназначены для обучения, а не для реального судовождения.</div>
-      </div><div className="module-view" hidden={activeTab !== "ecdis"}><EcdisModule ship={ship} targets={targets}/></div>
+      </div><div className="module-view" hidden={activeTab !== "ecdis"}><EcdisModule ship={ship} targets={targets} scenarioRun={scenarioRun}/></div>
+      {activeTab === "bridge" && <Suspense fallback={<p className="training-hint" role="status">Загружается 3D-мостик…</p>}>
+        <BridgeView ship={ship} targets={targets} visibilityNm={activeScenario.visibilityNm} autopilotEngaged={autopilot.engaged}
+          onThrottle={(throttlePercent) => updateShip((current) => ({ ...current, throttlePercent }))}
+          onRudder={(rudderDeg) => updateShip((current) => ({ ...current, rudderDeg }))}/>
+      </Suspense>}
     </section>
   </main>;
 }

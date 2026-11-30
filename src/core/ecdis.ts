@@ -155,10 +155,50 @@ function pointInChartArea(point: LocalPosition, area: ChartArea): boolean {
 
 export function chartedDepthAt(position: LocalPosition, areas: ChartArea[], defaultDepthM: number | null = null): number | null {
   if (areas.some((area) => area.kind === "land" && pointInChartArea(position, area))) return null;
-  const containing = areas.filter((area) =>
-    (area.kind === "charted" || area.kind === "shallow") && pointInChartArea(position, area));
-  if (!containing.length) return defaultDepthM;
-  return containing.reduce((depth, area) => Math.min(depth, area.depthM ?? defaultDepthM ?? 40), Infinity);
+  const depths = areas.filter((area) =>
+    area.kind !== "land" && Number.isFinite(area.depthM) && pointInChartArea(position, area))
+    .map((area) => area.depthM!);
+  return depths.length ? Math.min(...depths) : defaultDepthM;
+}
+
+const ROUTE_EPSILON = 1e-9;
+
+function edgeCrossings(leg: RouteLeg, ring: LocalPosition[]): number[] {
+  const dx = leg.to.eastNm - leg.from.eastNm;
+  const dy = leg.to.northNm - leg.from.northNm;
+  const fractions: number[] = [];
+  for (let i = 0; i < ring.length; i++) {
+    const a = ring[i];
+    const b = ring[(i + 1) % ring.length];
+    const ex = b.eastNm - a.eastNm;
+    const ey = b.northNm - a.northNm;
+    const ax = a.eastNm - leg.from.eastNm;
+    const ay = a.northNm - leg.from.northNm;
+    const determinant = dx * ey - dy * ex;
+    if (Math.abs(determinant) < 1e-14) {
+      if (Math.abs(ax * dy - ay * dx) > 1e-12) continue;
+      const scale = leg.distanceNm ** 2;
+      const start = (ax * dx + ay * dy) / scale;
+      const end = ((b.eastNm - leg.from.eastNm) * dx + (b.northNm - leg.from.northNm) * dy) / scale;
+      if (Math.min(start, end) <= 1 && Math.max(start, end) >= 0) {
+        fractions.push(Math.max(0, Math.min(start, end)), Math.min(1, Math.max(start, end)));
+      }
+      continue;
+    }
+    const along = (ax * ey - ay * ex) / determinant;
+    const edge = (ax * dy - ay * dx) / determinant;
+    if (along >= 0 && along <= 1 && edge >= 0 && edge <= 1) fractions.push(along);
+  }
+  return fractions;
+}
+
+function distanceToLeg(point: LocalPosition, leg: RouteLeg) {
+  const dx = leg.to.eastNm - leg.from.eastNm;
+  const dy = leg.to.northNm - leg.from.northNm;
+  const east = point.eastNm - leg.from.eastNm;
+  const north = point.northNm - leg.from.northNm;
+  const fraction = Math.max(0, Math.min(1, (east * dx + north * dy) / leg.distanceNm ** 2));
+  return Math.hypot(east - dx * fraction, north - dy * fraction);
 }
 
 export function assessRoute(
@@ -166,50 +206,56 @@ export function assessRoute(
   areas: ChartArea[],
   hazards: ChartHazard[],
   requiredDepthM: number,
-  sampleStepNm = 0.05,
 ): RouteAssessment {
   const landIntersections = new Set<string>();
   const shallowWaterIntersections = new Set<string>();
   const hazardIntersections = new Set<string>();
   const unchartedIntersections = new Set<string>();
-  const legs = buildRouteLegs(route);
+  const legs = buildRouteLegs(route).filter((leg) => leg.distanceNm > ROUTE_EPSILON);
   let minimumChartedDepthM: number | null = null;
   for (const leg of legs) {
-    const samples = Math.max(1, Math.ceil(leg.distanceNm / Math.max(0.01, sampleStepNm)));
-    for (let i = 0; i <= samples; i += 1) {
-      const fraction = i / samples;
-      const point = {
-        eastNm: leg.from.eastNm + (leg.to.eastNm - leg.from.eastNm) * fraction,
-        northNm: leg.from.northNm + (leg.to.northNm - leg.from.northNm) * fraction,
-      };
-      let isLand = false;
-      let hasDepthCoverage = false;
-      for (const area of areas) {
+    const coverage: Array<[number, number]> = [];
+    for (const area of areas) {
+      const crossings = [area.polygon, ...(area.holes ?? [])].flatMap((ring) => edgeCrossings(leg, ring));
+      const cuts = [0, ...crossings, 1].sort((a, b) => a - b);
+      let intersects = crossings.length > 0;
+      for (let i = 1; i < cuts.length; i++) {
+        if (cuts[i] - cuts[i - 1] <= ROUTE_EPSILON) continue;
+        const fraction = (cuts[i] + cuts[i - 1]) / 2;
+        const point = {
+          eastNm: leg.from.eastNm + (leg.to.eastNm - leg.from.eastNm) * fraction,
+          northNm: leg.from.northNm + (leg.to.northNm - leg.from.northNm) * fraction,
+        };
         if (!pointInChartArea(point, area)) continue;
-        if (area.kind === "land") {
-          landIntersections.add(area.name);
-          isLand = true;
-        } else {
-          hasDepthCoverage = true;
-          const depth = area.depthM ?? 40;
-          minimumChartedDepthM = minimumChartedDepthM === null ? depth : Math.min(minimumChartedDepthM, depth);
-          if (depth < requiredDepthM) shallowWaterIntersections.add(area.name);
-        }
+        intersects = true;
+        if (area.kind === "land" || Number.isFinite(area.depthM)) coverage.push([cuts[i - 1], cuts[i]]);
       }
-      if (!isLand && !hasDepthCoverage) unchartedIntersections.add("Участок без данных о глубинах");
-      for (const hazard of hazards) {
-        if (distanceNm(point, hazard.position) <= hazard.radiusNm) hazardIntersections.add(hazard.name);
+      if (!intersects) continue;
+      if (area.kind === "land") {
+        landIntersections.add(area.name);
+      } else if (area.depthM !== undefined && Number.isFinite(area.depthM)) {
+        minimumChartedDepthM = Math.min(minimumChartedDepthM ?? Infinity, area.depthM);
+        if (area.depthM < requiredDepthM) shallowWaterIntersections.add(area.name);
       }
+    }
+    let coveredTo = 0;
+    for (const [start, end] of coverage.sort((a, b) => a[0] - b[0])) {
+      if (start - coveredTo > ROUTE_EPSILON) break;
+      coveredTo = Math.max(coveredTo, end);
+    }
+    if (coveredTo < 1 - ROUTE_EPSILON) unchartedIntersections.add("Участок без данных о глубинах");
+    for (const hazard of hazards) {
+      if (distanceToLeg(hazard.position, leg) <= hazard.radiusNm) hazardIntersections.add(hazard.name);
     }
   }
   const warnings: string[] = [];
-  if (route.length < 2) warnings.push("Для проверки маршрута требуется не менее двух маршрутных точек.");
+  if (!legs.length) warnings.push("Для проверки маршрута нужны две точки с разными координатами.");
   if (landIntersections.size) warnings.push("Маршрут пересекает сушу: " + [...landIntersections].join(", "));
   if (shallowWaterIntersections.size) warnings.push("Недостаточная картографическая глубина: " + [...shallowWaterIntersections].join(", "));
   if (hazardIntersections.size) warnings.push("Маршрут проходит вблизи навигационных опасностей: " + [...hazardIntersections].join(", "));
   if (unchartedIntersections.size) warnings.push("Нет данных о глубинах: маршрут проходит по некартографированному участку.");
   return {
-    safe: route.length >= 2 && landIntersections.size === 0 && shallowWaterIntersections.size === 0 && hazardIntersections.size === 0 && unchartedIntersections.size === 0,
+    safe: legs.length > 0 && landIntersections.size === 0 && shallowWaterIntersections.size === 0 && hazardIntersections.size === 0 && unchartedIntersections.size === 0,
     totalDistanceNm: totalRouteDistanceNm(route),
     minimumChartedDepthM,
     requiredDepthM,
